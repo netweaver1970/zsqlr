@@ -69,6 +69,14 @@ CLASS zcl_sqlr_guard DEFINITION PUBLIC FINAL CREATE PUBLIC.
     CONSTANTS c_word_rest TYPE string
       VALUE 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_#$0123456789'.
     CONSTANTS c_digits TYPE string VALUE '0123456789'.
+    " The punctuation and operator characters SQL is written with. Outside a
+    " string literal or a quoted name -- both consumed before the tokeniser
+    " reaches its catch-all -- every character of a statement is a word, a
+    " digit or one of these. A character that is none of them (a full-width
+    " semicolon and the rest of the separator look-alikes, say) is refused
+    " rather than skipped, so a confusable cannot slip a second clause past a
+    " scan that simply steps over what it does not recognise.
+    CONSTANTS c_punct TYPE string VALUE '!#$%&()*+,-./:;<=>?@[]^_{|}~'.
 
     " Kinds of token. A literal keeps no content: once a string is recognised
     " it can never be read as syntax again, which is what makes a semicolon or
@@ -505,6 +513,21 @@ CLASS zcl_sqlr_guard IMPLEMENTATION.
         CONTINUE.
       ENDIF.
 
+      " A character that is not recognised SQL punctuation has no place
+      " outside a quoted literal or name, and those are already dealt with.
+      " Refuse it rather than carry it as a token nobody reads: it is how a
+      " look-alike separator would otherwise pass unseen.
+      IF lv_c CA c_punct.
+      ELSE.
+        es_diag-code = 'UNEXPECTED_CHAR'.
+        es_diag-what = 'Reading the statement.'.
+        es_diag-why  = |An unexpected character at position { lv_i } is not part of SQL syntax.|.
+        es_diag-fix  = 'Remove it. Outside of quoted text, only plain SQL punctuation is read.'.
+        rv_ok = abap_false.
+        CLEAR et_tokens.
+        RETURN.
+      ENDIF.
+
       " Everything else is one punctuation character. Depth is carried on the
       " token so the FROM clause can be read at its own bracket level.
       CLEAR ls_token.
@@ -551,22 +574,67 @@ CLASS zcl_sqlr_guard IMPLEMENTATION.
     " are not: they are the statement's own, and checking them against the
     " allow-list would refuse a legitimate query. What they read is checked,
     " because their own FROM clauses are scanned like any other.
+    "
+    " A CTE is introduced only in the header of a WITH clause:
+    "   WITH [RECURSIVE] name AS ( body ) [ , name AS ( body ) ]... <query>
+    " so the scan starts at each WITH keyword, stays at that WITH's own
+    " bracket depth, and takes name/AS/( groups one after another, stepping
+    " over each parenthesised body to the comma that would introduce the
+    " next. It stops at the main query. The earlier version matched the
+    " name/AS/( shape wherever it sat, so a FROM-list entry written
+    " "t AS ( x )" was read as a CTE and the table t never reached the
+    " allow-list. The shape alone is not enough; the position is what counts.
     DATA(lv_total) = lines( it_tokens ).
 
-    LOOP AT it_tokens INTO DATA(ls_name) WHERE kind = 'W'.
-      DATA(lv_idx) = sy-tabix.
-      IF lv_idx = 1 OR lv_idx + 2 > lv_total.
+    LOOP AT it_tokens INTO DATA(ls_with) WHERE kind = 'W' AND ( upper = 'WITH' OR upper = 'RECURSIVE' ).
+
+      " RECURSIVE opens a header only after WITH. On its own it is reached
+      " through the WITH that precedes it, so skip it as a starting point.
+      IF ls_with-upper = 'RECURSIVE'.
         CONTINUE.
       ENDIF.
-      DATA(ls_prev) = it_tokens[ lv_idx - 1 ].
-      DATA(ls_as)   = it_tokens[ lv_idx + 1 ].
-      DATA(ls_open) = it_tokens[ lv_idx + 2 ].
-      IF ls_as-kind = 'W' AND ls_as-upper = 'AS'
-         AND ls_open-kind = 'P' AND ls_open-value = '('
-         AND ( ( ls_prev-kind = 'W' AND ( ls_prev-upper = 'WITH' OR ls_prev-upper = 'RECURSIVE' ) )
-            OR ( ls_prev-kind = 'P' AND ls_prev-value = ',' ) ).
-        APPEND ls_name-upper TO rt_ctes.
+
+      DATA(lv_depth) = ls_with-depth.
+      DATA(lv_j)     = sy-tabix + 1.
+
+      " Step over a RECURSIVE that follows WITH.
+      IF lv_j <= lv_total AND it_tokens[ lv_j ]-kind = 'W' AND it_tokens[ lv_j ]-upper = 'RECURSIVE'.
+        lv_j = lv_j + 1.
       ENDIF.
+
+      " Take name AS ( body ) groups, comma-separated, at the header's depth.
+      WHILE lv_j + 2 <= lv_total.
+        DATA(ls_name) = it_tokens[ lv_j ].
+        DATA(ls_as)   = it_tokens[ lv_j + 1 ].
+        DATA(ls_open) = it_tokens[ lv_j + 2 ].
+        IF NOT ( ls_name-kind = 'W' AND ls_name-depth = lv_depth
+                 AND ls_as-kind = 'W' AND ls_as-upper = 'AS'
+                 AND ls_open-kind = 'P' AND ls_open-value = '(' AND ls_open-depth = lv_depth ).
+          EXIT.
+        ENDIF.
+        APPEND ls_name-upper TO rt_ctes.
+
+        " On past the body: its own closing bracket is the next ) back at the
+        " header's depth; the brackets inside it sit deeper and are skipped.
+        lv_j = lv_j + 3.
+        WHILE lv_j <= lv_total.
+          DATA(ls_b) = it_tokens[ lv_j ].
+          lv_j = lv_j + 1.
+          IF ls_b-kind = 'P' AND ls_b-value = ')' AND ls_b-depth = lv_depth.
+            EXIT.
+          ENDIF.
+        ENDWHILE.
+
+        " Another CTE follows only across a comma at the header's depth.
+        " Anything else is the main query, and the header is done.
+        IF lv_j <= lv_total AND it_tokens[ lv_j ]-kind = 'P'
+           AND it_tokens[ lv_j ]-value = ',' AND it_tokens[ lv_j ]-depth = lv_depth.
+          lv_j = lv_j + 1.
+          CONTINUE.
+        ENDIF.
+        EXIT.
+      ENDWHILE.
+
     ENDLOOP.
 
   ENDMETHOD.
@@ -649,9 +717,17 @@ CLASS zcl_sqlr_guard IMPLEMENTATION.
             IF lv_j < lv_total.
               DATA(ls_next) = it_tokens[ lv_j + 1 ].
               IF ls_next-kind = 'W' AND ls_next-upper = 'AS' AND lv_j + 1 < lv_total.
-                ls_source-alias   = it_tokens[ lv_j + 2 ]-upper.
-                ls_source-aliased = abap_true.
-                lv_j = lv_j + 2.
+                " AS has to be followed by a name. If it is not -- an opening
+                " bracket, say -- the statement is malformed and will fail its
+                " own parse; the guard leaves the source named, takes no alias
+                " from the wrong token, and reads on. The client rewriter
+                " relies on a real alias, so a bracket must never become one.
+                DATA(ls_alias) = it_tokens[ lv_j + 2 ].
+                IF ls_alias-kind = 'W' OR ls_alias-kind = 'Q'.
+                  ls_source-alias   = ls_alias-upper.
+                  ls_source-aliased = abap_true.
+                  lv_j = lv_j + 2.
+                ENDIF.
               ELSEIF ls_next-kind = 'W'.
                 READ TABLE lt_stoppers TRANSPORTING NO FIELDS WITH KEY table_line = ls_next-upper.
                 IF sy-subrc <> 0.
@@ -741,4 +817,3 @@ CLASS zcl_sqlr_guard IMPLEMENTATION.
   ENDMETHOD.
 
 ENDCLASS.
-

@@ -58,6 +58,11 @@ CLASS ltcl_guard DEFINITION FINAL FOR TESTING
     METHODS cte_shadowing_a_table      FOR TESTING.
     METHODS mixed_case_drop            FOR TESTING.
     METHODS source_after_join_and_on   FOR TESTING.
+    METHODS from_list_as_paren_source  FOR TESTING.
+    METHODS fake_cte_after_real_with   FOR TESTING.
+    METHODS multi_cte_header           FOR TESTING.
+    METHODS alias_not_bracket          FOR TESTING.
+    METHODS nonascii_separator         FOR TESTING.
 
     " What reaches the database: comments gone, literals kept.
     METHODS strip_line_comment         FOR TESTING.
@@ -328,6 +333,69 @@ CLASS ltcl_guard IMPLEMENTATION.
     cl_abap_unit_assert=>assert_true( act = ls-ok msg = 'comma source after an ON clause' ).
     READ TABLE ls-sources TRANSPORTING NO FIELDS WITH KEY name = `MARD`.
     cl_abap_unit_assert=>assert_subrc( exp = 0 msg = 'the source after the ON clause was seen' ).
+  ENDMETHOD.
+
+  METHOD from_list_as_paren_source.
+    " "t AS ( x )" in a FROM list is not a CTE -- there is no WITH. The table
+    " must still be collected, or it would reach the database unchecked. The
+    " construct is not valid SQL and the database refuses it, but the guard
+    " must not be the thing that lets the name through unseen.
+    DATA(ls) = zcl_sqlr_guard=>check( `SELECT * FROM mara, marc AS ( x )` ).
+    cl_abap_unit_assert=>assert_true( act = ls-ok msg = 'admitted' ).
+    cl_abap_unit_assert=>assert_equals( exp = 2 act = lines( ls-sources ) msg = 'both tables are sources' ).
+    READ TABLE ls-sources TRANSPORTING NO FIELDS WITH KEY name = `MARC`.
+    cl_abap_unit_assert=>assert_subrc( exp = 0 msg = 'the second table is not hidden as a CTE' ).
+  ENDMETHOD.
+
+  METHOD fake_cte_after_real_with.
+    " A genuine WITH, then a fabricated "name AS ( x )" in the main FROM list.
+    " The fabricated name is introduced by no WITH header and must not be
+    " taken for a CTE: the table it names has to reach the allow-list.
+    DATA(ls) = zcl_sqlr_guard=>check(
+      `WITH good AS ( SELECT matnr FROM mara ) SELECT * FROM good, marc AS ( x )` ).
+    cl_abap_unit_assert=>assert_true( act = ls-ok msg = 'admitted' ).
+    READ TABLE ls-sources TRANSPORTING NO FIELDS WITH KEY name = `MARC`.
+    cl_abap_unit_assert=>assert_subrc( exp = 0 msg = 'marc is a source, not mistaken for a CTE' ).
+    READ TABLE ls-sources TRANSPORTING NO FIELDS WITH KEY name = `GOOD`.
+    cl_abap_unit_assert=>assert_subrc( exp = 4 msg = 'the real CTE is still not a source' ).
+  ENDMETHOD.
+
+  METHOD multi_cte_header.
+    " Two real CTEs, comma-separated. Both are the statement's own names; the
+    " tables their bodies read are the only sources.
+    DATA(ls) = zcl_sqlr_guard=>check(
+      `WITH a AS ( SELECT matnr FROM mara ), b AS ( SELECT matnr FROM marc ) ` &&
+      `SELECT * FROM a JOIN b ON a.matnr = b.matnr` ).
+    cl_abap_unit_assert=>assert_true( act = ls-ok msg = 'two CTEs' ).
+    cl_abap_unit_assert=>assert_equals( exp = 2 act = lines( ls-sources ) msg = 'mara and marc only' ).
+    READ TABLE ls-sources TRANSPORTING NO FIELDS WITH KEY name = `A`.
+    cl_abap_unit_assert=>assert_subrc( exp = 4 msg = 'the first CTE name is not a table' ).
+    READ TABLE ls-sources TRANSPORTING NO FIELDS WITH KEY name = `B`.
+    cl_abap_unit_assert=>assert_subrc( exp = 4 msg = 'the second CTE name is not a table' ).
+  ENDMETHOD.
+
+  METHOD alias_not_bracket.
+    " AS followed by a bracket is malformed. The table stays a source, and no
+    " source takes the bracket as its alias -- the client rewriter splices on
+    " the alias and must never be handed one.
+    DATA(ls) = zcl_sqlr_guard=>check( `SELECT * FROM mara JOIN marc AS ( x ) ON mara.matnr = marc.matnr` ).
+    cl_abap_unit_assert=>assert_true( act = ls-ok msg = 'admitted' ).
+    LOOP AT ls-sources INTO DATA(ls_src).
+      cl_abap_unit_assert=>assert_differs( exp = `(` act = ls_src-alias msg = 'no alias is a bracket' ).
+    ENDLOOP.
+    READ TABLE ls-sources WITH KEY name = `MARC` INTO ls_src.
+    cl_abap_unit_assert=>assert_subrc( exp = 0 msg = 'marc is a source' ).
+    cl_abap_unit_assert=>assert_equals( exp = `MARC` act = ls_src-alias msg = 'and keeps its own name' ).
+  ENDMETHOD.
+
+  METHOD nonascii_separator.
+    " A full-width semicolon is not punctuation the tokeniser knows. It is
+    " refused, not stepped over -- stepping over it would leave the second
+    " SELECT standing as a quietly admitted extra clause.
+    assert_refused(
+      iv_sql  = `SELECT * FROM mara ；SELECT * FROM marc`
+      iv_code = `UNEXPECTED_CHAR`
+      iv_msg  = 'a full-width semicolon' ).
   ENDMETHOD.
 
   METHOD strip_line_comment.
