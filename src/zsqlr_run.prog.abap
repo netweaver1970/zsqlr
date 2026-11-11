@@ -373,6 +373,18 @@ CLASS lcl_app DEFINITION CREATE PRIVATE.
     CLASS-METHODS say
       IMPORTING is_diag TYPE zcl_sqlr_guard=>ty_diag.
 
+    "! The popup's lines for a diagnosis: each part word-wrapped to the
+    "! popup width, at most four lines in all.
+    CLASS-METHODS popup_lines
+      IMPORTING is_diag         TYPE zcl_sqlr_guard=>ty_diag
+      RETURNING VALUE(rt_lines) TYPE string_table.
+
+    "! Word-wraps a text to lines of at most iv_width characters.
+    CLASS-METHODS wrap
+      IMPORTING iv_text         TYPE string
+                iv_width        TYPE i
+      RETURNING VALUE(rt_lines) TYPE string_table.
+
     CLASS-METHODS show
       IMPORTING ir_data      TYPE REF TO data
                 iv_rows      TYPE i
@@ -1793,12 +1805,83 @@ CLASS lcl_app IMPLEMENTATION.
       RETURN.
     ENDIF.
 
+    " POPUP_TO_INFORM shows four lines of 80 characters and cuts the rest
+    " off without a sign. A fix that ran past 80 characters lost its second
+    " half ("... Adding to"), so every part is wrapped first.
+    DATA(lt_lines) = popup_lines( is_diag ).
     CALL FUNCTION 'POPUP_TO_INFORM'
       EXPORTING
         titel = 'SQL reporting'
-        txt1  = CONV char80( is_diag-what )
-        txt2  = CONV char80( is_diag-why )
-        txt3  = CONV char80( is_diag-fix ).
+        txt1  = VALUE string( lt_lines[ 1 ] OPTIONAL )
+        txt2  = VALUE string( lt_lines[ 2 ] OPTIONAL )
+        txt3  = VALUE string( lt_lines[ 3 ] OPTIONAL )
+        txt4  = VALUE string( lt_lines[ 4 ] OPTIONAL ).
+
+  ENDMETHOD.
+
+
+  METHOD popup_lines.
+
+    " The popup is 78 characters wide inside its frame. Each part keeps its
+    " own lines while the three fit in four; otherwise why and fix share the
+    " three lines under what, and a text that still does not fit ends in an
+    " ellipsis (the log keeps the whole reason).
+    CONSTANTS lc_width TYPE i VALUE 78.
+
+    DATA(lt_what) = wrap( iv_text = is_diag-what iv_width = lc_width ).
+    DATA(lt_why)  = wrap( iv_text = is_diag-why  iv_width = lc_width ).
+    DATA(lt_fix)  = wrap( iv_text = is_diag-fix  iv_width = lc_width ).
+
+    IF lines( lt_what ) + lines( lt_why ) + lines( lt_fix ) <= 4.
+      APPEND LINES OF lt_what TO rt_lines.
+      APPEND LINES OF lt_why  TO rt_lines.
+      APPEND LINES OF lt_fix  TO rt_lines.
+      RETURN.
+    ENDIF.
+
+    APPEND VALUE #( lt_what[ 1 ] OPTIONAL ) TO rt_lines.
+    DATA(lt_rest) = wrap( iv_text  = condense( |{ is_diag-why } { is_diag-fix }| )
+                          iv_width = lc_width ).
+    LOOP AT lt_rest INTO DATA(lv_line) FROM 1 TO 3.
+      APPEND lv_line TO rt_lines.
+    ENDLOOP.
+    IF lines( lt_rest ) > 3.
+      DATA(lv_last) = rt_lines[ 4 ].
+      IF strlen( lv_last ) > lc_width - 3.
+        lv_last = substring( val = lv_last len = lc_width - 3 ).
+      ENDIF.
+      rt_lines[ 4 ] = |{ lv_last }...|.
+    ENDIF.
+
+  ENDMETHOD.
+
+
+  METHOD wrap.
+
+    DATA lv_line TYPE string.
+    SPLIT condense( iv_text ) AT space INTO TABLE DATA(lt_words).
+    LOOP AT lt_words INTO DATA(lv_word).
+      " A single word longer than a line is cut into pieces of a line each.
+      WHILE strlen( lv_word ) > iv_width.
+        IF lv_line IS NOT INITIAL.
+          APPEND lv_line TO rt_lines.
+          CLEAR lv_line.
+        ENDIF.
+        APPEND substring( val = lv_word len = iv_width ) TO rt_lines.
+        lv_word = substring( val = lv_word off = iv_width ).
+      ENDWHILE.
+      IF lv_line IS INITIAL.
+        lv_line = lv_word.
+      ELSEIF strlen( lv_line ) + 1 + strlen( lv_word ) <= iv_width.
+        lv_line = |{ lv_line } { lv_word }|.
+      ELSE.
+        APPEND lv_line TO rt_lines.
+        lv_line = lv_word.
+      ENDIF.
+    ENDLOOP.
+    IF lv_line IS NOT INITIAL.
+      APPEND lv_line TO rt_lines.
+    ENDIF.
 
   ENDMETHOD.
 
