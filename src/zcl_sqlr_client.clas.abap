@@ -97,7 +97,12 @@ CLASS zcl_sqlr_client IMPLEMENTATION.
       " table's own name takes its place, so the rest of the statement still
       " resolves.
       IF ls_source-aliased = abap_false.
-        lv_derived = |{ lv_derived } { ls_source-alias }|.
+        " Quoted when the bare name is not one HANA can read. That is every
+        " name with a namespace: the slashes in /BIC/AZDEMO01 end the statement.
+        lv_derived = COND #(
+          WHEN ls_source-alias CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_'
+          THEN |{ lv_derived } { ls_source-alias }|
+          ELSE |{ lv_derived } "{ ls_source-alias }"| ).
       ENDIF.
 
       rv_sql = substring( val = rv_sql len = ls_source-offset )
@@ -152,4 +157,5 @@ CLASS zcl_sqlr_client IMPLEMENTATION.
   ENDMETHOD.
 
 ENDCLASS.
+
 

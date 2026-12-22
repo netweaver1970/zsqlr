@@ -30,6 +30,7 @@ CLASS ltcl_client DEFINITION FINAL FOR TESTING
     METHODS two_tables_both_done   FOR TESTING.
     METHODS subquery_source        FOR TESTING.
     METHODS union_both_branches    FOR TESTING.
+    METHODS namespaced_name_quoted FOR TESTING.
     METHODS quoted_name_kept       FOR TESTING.
     METHODS mandant_column         FOR TESTING.
     METHODS where_clause_intact    FOR TESTING.
@@ -142,6 +143,14 @@ CLASS ltcl_client IMPLEMENTATION.
       exp = `SELECT * FROM (SELECT * FROM "MARA" WHERE MANDT = '250') MARA`
       act = rewritten( iv_sql = `SELECT * FROM "MARA"` iv_dependent = `MARA` )
       msg = 'a quoted name survives the rewrite' ).
+  ENDMETHOD.
+
+  METHOD namespaced_name_quoted.
+    " The name the derived table takes needs quotes of its own.
+    cl_abap_unit_assert=>assert_equals(
+      exp = `SELECT * FROM (SELECT * FROM "/BIC/AZDEMO01" WHERE MANDT = '250') "/BIC/AZDEMO01"`
+      act = rewritten( iv_sql = `SELECT * FROM "/BIC/AZDEMO01"` iv_dependent = `/BIC/AZDEMO01` )
+      msg = 'a namespaced name is quoted as an alias too' ).
   ENDMETHOD.
 
   METHOD mandant_column.
