@@ -144,6 +144,11 @@ CLASS zcl_sqlr_out DEFINITION PUBLIC FINAL CREATE PUBLIC.
       IMPORTING iv_content       TYPE xstring
       RETURNING VALUE(rt_solix)  TYPE solix_tab.
 
+    "! The full name of a mail attachment, which its subject is too short for.
+    CLASS-METHODS attachment_header
+      IMPORTING iv_file          TYPE string
+      RETURNING VALUE(rt_header) TYPE soli_tab.
+
 ENDCLASS.
 
 
@@ -566,6 +571,18 @@ CLASS zcl_sqlr_out IMPLEMENTATION.
   ENDMETHOD.
 
 
+  METHOD attachment_header.
+
+    " ADD_ATTACHMENT has its own parameter for the file name on 816 but not on
+    " 7.57. It only fills this header, so filling it here works on both.
+    DATA(lo_header) = cl_bcs_objhead=>create( ).
+    lo_header->set_description( iv_file ).
+    lo_header->set_filename( iv_file ).
+    rt_header = lo_header->mt_objhead.
+
+  ENDMETHOD.
+
+
   METHOD to_mail.
 
     DATA lt_body TYPE soli_tab.
@@ -602,7 +619,7 @@ CLASS zcl_sqlr_out IMPLEMENTATION.
           i_attachment_subject  = CONV sood-objdes( iv_file )
           i_attachment_size     = CONV sood-objlen( xstrlen( iv_content ) )
           i_att_content_hex     = as_solix( iv_content )
-          i_attachment_filename = iv_file ).
+          i_attachment_header   = attachment_header( iv_file ) ).
 
         IF iv_attach_sql = abap_true.
           " UTF-8, with Windows line ends so it opens as lines in anything a
@@ -618,7 +635,7 @@ CLASS zcl_sqlr_out IMPLEMENTATION.
             i_attachment_subject  = CONV sood-objdes( lv_sql_file )
             i_attachment_size     = CONV sood-objlen( xstrlen( lv_sql_x ) )
             i_att_content_hex     = as_solix( lv_sql_x )
-            i_attachment_filename = lv_sql_file ).
+            i_attachment_header   = attachment_header( lv_sql_file ) ).
         ENDIF.
 
         DATA(lo_send) = cl_bcs=>create_persistent( ).
