@@ -434,7 +434,7 @@ through the same method.
 **CSV.** Binary mode, not text: text mode takes the line ending and code page
 from the application server's platform, so the same query on another host would
 produce a different file. Here both are chosen — CRLF, UTF-8, with a byte-order
-mark, without which a spreadsheet guesses the code page. A full stop for
+mark, without which a spreadsheet guesses the code page. The header line is written through the same line writer as the rows and ends in CRLF like them. A full stop for
 decimals, the minus sign in front, ISO dates, quoting only where needed with an
 internal quote doubled. ABAP hands a negative packed number over with the sign
 at the **end** (`1234.56-`) and a positive one with a blank where the sign would
