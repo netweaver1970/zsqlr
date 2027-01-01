@@ -70,6 +70,30 @@ CLASS ltcl_guard DEFINITION FINAL FOR TESTING
     METHODS strip_nested_block         FOR TESTING.
     METHODS strip_keeps_quoted_name    FOR TESTING.
 
+    " Tables a scan can lose sight of. HANA executes nearly all of these.
+    METHODS assert_reads
+      IMPORTING iv_sql     TYPE string
+                iv_sources TYPE string.
+    METHODS with_reads_own_table           FOR TESTING.
+    METHODS with_name_read_before_it       FOR TESTING.
+    METHODS with_name_outside_its_level    FOR TESTING.
+    METHODS with_recursive_own_name        FOR TESTING.
+    METHODS with_name_in_later_body        FOR TESTING.
+    METHODS quoted_name_is_not_the_with    FOR TESTING.
+    METHODS table_in_brackets              FOR TESTING.
+    METHODS join_in_brackets               FOR TESTING.
+    METHODS join_of_query_in_brackets      FOR TESTING.
+    METHODS union_in_brackets              FOR TESTING.
+    METHODS left_function_in_on            FOR TESTING.
+    METHODS right_function_after_on        FOR TESTING.
+    METHODS alias_offset                   FOR TESTING.
+    METHODS alias_window                   FOR TESTING.
+    METHODS joined_alias_window            FOR TESTING.
+    METHODS column_named_window            FOR TESTING.
+    METHODS limit_still_ends_the_clause    FOR TESTING.
+    METHODS group_by_is_no_source          FOR TESTING.
+    METHODS hint_is_no_source              FOR TESTING.
+
 ENDCLASS.
 
 
@@ -426,6 +450,114 @@ CLASS ltcl_guard IMPLEMENTATION.
       `SELECT "A--B" FROM mara /* x */` ).
     cl_abap_unit_assert=>assert_equals( exp = `SELECT "A--B" FROM mara  ` act = lv
                                         msg = 'a quoted name is kept as typed' ).
+  ENDMETHOD.
+
+  METHOD assert_reads.
+    DATA lv_names TYPE string.
+    DATA(ls) = zcl_sqlr_guard=>check( iv_sql ).
+    cl_abap_unit_assert=>assert_true( act = ls-ok msg = |refused with { ls-diag-code } -- { ls-diag-why }| ).
+    LOOP AT ls-sources INTO DATA(ls_source).
+      lv_names = |{ lv_names } { ls_source-name }|.
+    ENDLOOP.
+    cl_abap_unit_assert=>assert_equals( exp = iv_sources act = condense( lv_names ) msg = 'every table read, in order' ).
+  ENDMETHOD.
+
+  METHOD with_reads_own_table.
+    assert_reads( iv_sql     = `WITH mara AS ( SELECT a.matnr FROM mara a JOIN marc b ON a.matnr = b.matnr ) SELECT * FROM mara`
+                  iv_sources = `MARA MARC` ).
+  ENDMETHOD.
+
+  METHOD with_name_read_before_it.
+    assert_reads( iv_sql     = `WITH x AS ( SELECT matnr FROM marc ), marc AS ( SELECT matnr FROM mara ) SELECT * FROM x, marc`
+                  iv_sources = `MARC MARA` ).
+  ENDMETHOD.
+
+  METHOD with_name_outside_its_level.
+    assert_reads( iv_sql     = `SELECT * FROM ( WITH marc AS ( SELECT matnr FROM mara ) SELECT * FROM marc ) x, marc y`
+                  iv_sources = `MARA MARC` ).
+  ENDMETHOD.
+
+  METHOD with_recursive_own_name.
+    assert_reads( iv_sql     = `WITH RECURSIVE a AS ( SELECT matnr FROM mara UNION ALL SELECT matnr FROM a ) SELECT * FROM a`
+                  iv_sources = `MARA` ).
+  ENDMETHOD.
+
+  METHOD with_name_in_later_body.
+    assert_reads( iv_sql     = `WITH a AS ( SELECT matnr FROM mara ), b AS ( SELECT matnr FROM a ) SELECT * FROM b`
+                  iv_sources = `MARA` ).
+  ENDMETHOD.
+
+  METHOD quoted_name_is_not_the_with.
+    assert_reads( iv_sql     = `WITH marc AS ( SELECT matnr FROM mara ) SELECT * FROM "marc"`
+                  iv_sources = `MARA MARC` ).
+  ENDMETHOD.
+
+  METHOD table_in_brackets.
+    assert_refused( iv_sql  = `SELECT * FROM mara, ( marc )`
+                    iv_code = `UNREADABLE_SOURCE`
+                    iv_msg  = 'a bracket that hides a table' ).
+  ENDMETHOD.
+
+  METHOD join_in_brackets.
+    assert_refused( iv_sql  = `SELECT * FROM mara a JOIN ( marc b JOIN mard c ON b.matnr = c.matnr ) ON a.matnr = b.matnr`
+                    iv_code = `UNREADABLE_SOURCE`
+                    iv_msg  = 'a bracket that hides a table' ).
+  ENDMETHOD.
+
+  METHOD join_of_query_in_brackets.
+    assert_refused( iv_sql  = `SELECT * FROM ( ( SELECT matnr FROM mara ) a CROSS JOIN marc b )`
+                    iv_code = `UNREADABLE_SOURCE`
+                    iv_msg  = 'a bracket that hides a table' ).
+  ENDMETHOD.
+
+  METHOD union_in_brackets.
+    assert_reads( iv_sql     = `SELECT * FROM ( ( SELECT matnr FROM mara ) UNION ( SELECT matnr FROM marc ) ) x, mard`
+                  iv_sources = `MARA MARC MARD` ).
+  ENDMETHOD.
+
+  METHOD left_function_in_on.
+    assert_reads( iv_sql     = `SELECT * FROM mara a JOIN marc b ON a.matnr = LEFT( b.matnr, 40 ), mard c`
+                  iv_sources = `MARA MARC MARD` ).
+  ENDMETHOD.
+
+  METHOD right_function_after_on.
+    assert_reads( iv_sql     = `SELECT * FROM mara a JOIN marc b ON RIGHT( b.matnr, 40 ) = a.matnr, mard c`
+                  iv_sources = `MARA MARC MARD` ).
+  ENDMETHOD.
+
+  METHOD alias_offset.
+    assert_reads( iv_sql     = `SELECT * FROM mara offset, marc c`
+                  iv_sources = `MARA MARC` ).
+  ENDMETHOD.
+
+  METHOD alias_window.
+    assert_reads( iv_sql     = `SELECT * FROM mara window, marc c`
+                  iv_sources = `MARA MARC` ).
+  ENDMETHOD.
+
+  METHOD joined_alias_window.
+    assert_reads( iv_sql     = `SELECT * FROM mara a JOIN marc window ON window.matnr = a.matnr, mard c`
+                  iv_sources = `MARA MARC MARD` ).
+  ENDMETHOD.
+
+  METHOD column_named_window.
+    assert_reads( iv_sql     = `SELECT * FROM mara a JOIN marc b ON a.window = b.window AND window = 1, mard c`
+                  iv_sources = `MARA MARC MARD` ).
+  ENDMETHOD.
+
+  METHOD limit_still_ends_the_clause.
+    assert_reads( iv_sql     = `SELECT * FROM mara LIMIT 10 OFFSET 5`
+                  iv_sources = `MARA` ).
+  ENDMETHOD.
+
+  METHOD group_by_is_no_source.
+    assert_reads( iv_sql     = `SELECT a, b FROM mara a LEFT OUTER JOIN marc b ON a.matnr = b.matnr GROUP BY a, b ORDER BY a, b`
+                  iv_sources = `MARA MARC` ).
+  ENDMETHOD.
+
+  METHOD hint_is_no_source.
+    assert_reads( iv_sql     = `SELECT * FROM mara WITH HINT( NO_CS_JOIN, NO_HASH_JOIN )`
+                  iv_sources = `MARA` ).
   ENDMETHOD.
 
 ENDCLASS.

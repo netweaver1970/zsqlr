@@ -111,13 +111,40 @@ CLASS zcl_sqlr_guard DEFINITION PUBLIC FINAL CREATE PUBLIC.
     " the clause carries on afterwards: in
     "   FROM a JOIN b ON a.x = b.x, c
     " the c is a third source, and a scan that stopped at ON would never see
-    " it -- so the allow-list would never be asked about it. That is the one
+    " it -- so the allow-list would never be asked about it. That is one
     " way a table gets read without being approved, and a test exists for it.
+    " FOR, WITH and OFFSET are not here either: the clause can carry on after
+    " them. Whether a word in this list really ends it, ENDS_CLAUSE decides.
     CLASS-METHODS clause_enders RETURNING VALUE(rt_words) TYPE string_table.
 
     " Words that may follow a source without being its alias. The enders, plus
     " the join words: "JOIN marc ON ..." must not read ON as the alias of marc.
     CLASS-METHODS alias_stoppers RETURNING VALUE(rt_words) TYPE string_table.
+
+    " Where a WITH name hides a table: after its own body (from its own start
+    " with RECURSIVE) up to the end of the bracket level it was written on.
+    " Everywhere else the same name is a table, and HANA reads it as one.
+    TYPES: BEGIN OF ty_scope,
+             name TYPE string,
+             from TYPE i,
+             to   TYPE i,
+           END OF ty_scope.
+    TYPES tt_scope TYPE STANDARD TABLE OF ty_scope WITH EMPTY KEY.
+
+    " Whether the word at this position really ends the FROM clause. LEFT( )
+    " is a function, and WINDOW can be an alias or a column: a scan that
+    " stopped there would never see the table after the next comma.
+    CLASS-METHODS ends_clause
+      IMPORTING it_tokens      TYPE tt_token
+                iv_index       TYPE i
+      RETURNING VALUE(rv_ends) TYPE abap_bool.
+
+    " Whether the bracket at this position in a FROM list holds a query. A
+    " bracket around tables or a join would hide names from the allow-list.
+    CLASS-METHODS holds_query
+      IMPORTING it_tokens     TYPE tt_token
+                iv_index      TYPE i
+      RETURNING VALUE(rv_yes) TYPE abap_bool.
 
     CLASS-METHODS tokenize
       IMPORTING iv_sql       TYPE string
@@ -127,11 +154,11 @@ CLASS zcl_sqlr_guard DEFINITION PUBLIC FINAL CREATE PUBLIC.
 
     CLASS-METHODS collect_ctes
       IMPORTING it_tokens      TYPE tt_token
-      RETURNING VALUE(rt_ctes) TYPE string_table.
+      RETURNING VALUE(rt_ctes) TYPE tt_scope.
 
     CLASS-METHODS collect_sources
       IMPORTING it_tokens    TYPE tt_token
-                it_ctes      TYPE string_table
+                it_ctes      TYPE tt_scope
       EXPORTING et_sources   TYPE tt_source
                 es_diag      TYPE ty_diag
       RETURNING VALUE(rv_ok) TYPE abap_bool.
@@ -229,10 +256,13 @@ CLASS zcl_sqlr_guard IMPLEMENTATION.
     ENDLOOP.
 
     " 5 and 6. What the statement reads.
-    rs_result-ctes = collect_ctes( lt_tokens ).
+    DATA(lt_scopes) = collect_ctes( lt_tokens ).
+    LOOP AT lt_scopes INTO DATA(ls_scope).
+      APPEND ls_scope-name TO rs_result-ctes.
+    ENDLOOP.
 
     IF collect_sources( EXPORTING it_tokens  = lt_tokens
-                                  it_ctes    = rs_result-ctes
+                                  it_ctes    = lt_scopes
                         IMPORTING et_sources = rs_result-sources
                                   es_diag    = ls_diag ) = abap_false.
       CLEAR: rs_result-sources, rs_result-ctes.
@@ -598,7 +628,9 @@ CLASS zcl_sqlr_guard IMPLEMENTATION.
       DATA(lv_j)     = sy-tabix + 1.
 
       " Step over a RECURSIVE that follows WITH.
+      DATA(lv_recursive) = abap_false.
       IF lv_j <= lv_total AND it_tokens[ lv_j ]-kind = 'W' AND it_tokens[ lv_j ]-upper = 'RECURSIVE'.
+        lv_recursive = abap_true.
         lv_j = lv_j + 1.
       ENDIF.
 
@@ -612,7 +644,6 @@ CLASS zcl_sqlr_guard IMPLEMENTATION.
                  AND ls_open-kind = 'P' AND ls_open-value = '(' AND ls_open-depth = lv_depth ).
           EXIT.
         ENDIF.
-        APPEND ls_name-upper TO rt_ctes.
 
         " On past the body: its own closing bracket is the next ) back at the
         " header's depth; the brackets inside it sit deeper and are skipped.
@@ -624,6 +655,19 @@ CLASS zcl_sqlr_guard IMPLEMENTATION.
             EXIT.
           ENDIF.
         ENDWHILE.
+
+        " Inside its own body the name is still the table: WITH mara AS
+        " ( SELECT ... FROM mara ) reads the real MARA, and the allow-list
+        " has to hear about it.
+        DATA(ls_scope) = VALUE ty_scope( name = ls_name-upper from = ls_b-offset to = 2147483647 ).
+        IF lv_recursive = abap_true.
+          ls_scope-from = ls_name-offset.
+        ENDIF.
+        LOOP AT it_tokens INTO DATA(ls_end) FROM lv_j WHERE depth < lv_depth.
+          ls_scope-to = ls_end-offset.
+          EXIT.
+        ENDLOOP.
+        APPEND ls_scope TO rt_ctes.
 
         " Another CTE follows only across a comma at the header's depth.
         " Anything else is the main query, and the header is done.
@@ -671,7 +715,7 @@ CLASS zcl_sqlr_guard IMPLEMENTATION.
 
         IF ls_n-depth = lv_depth AND ls_n-kind = 'W'.
           READ TABLE lt_enders TRANSPORTING NO FIELDS WITH KEY table_line = ls_n-upper.
-          IF sy-subrc = 0.
+          IF sy-subrc = 0 AND ends_clause( it_tokens = it_tokens iv_index = lv_j ) = abap_true.
             EXIT.
           ENDIF.
         ENDIF.
@@ -679,7 +723,17 @@ CLASS zcl_sqlr_guard IMPLEMENTATION.
         IF lv_expect = abap_true.
 
           IF ls_n-kind = 'P' AND ls_n-value = '('.
-            " A derived table. Its own FROM is found by this same loop.
+            " A derived table. Its own FROM is found by this same loop. Any
+            " other bracket is refused: HANA accepts ( marc b JOIN mard c ON
+            " ... ) here, and nothing would report MARC.
+            IF holds_query( it_tokens = it_tokens iv_index = lv_j ) = abap_false.
+              es_diag-code = 'UNREADABLE_SOURCE'.
+              es_diag-what = 'Checking the statement.'.
+              es_diag-why  = |The bracket at position { ls_n-offset } in the FROM clause does not hold a query.|.
+              es_diag-fix  = 'Write the tables and joins without that bracket, or make it a SELECT of its own.'.
+              rv_ok = abap_false.
+              RETURN.
+            ENDIF.
             lv_expect = abap_false.
 
           ELSEIF ls_n-kind = 'W' OR ls_n-kind = 'Q'.
@@ -743,8 +797,15 @@ CLASS zcl_sqlr_guard IMPLEMENTATION.
             ENDIF.
 
             " A name the WITH clause introduced is not a table.
-            READ TABLE it_ctes TRANSPORTING NO FIELDS WITH KEY table_line = ls_source-name.
-            IF sy-subrc <> 0.
+            " A name in quotes is compared as written: "mara" is not MARA.
+            DATA(lv_written) = COND string( WHEN ls_n-kind = 'Q' THEN ls_n-value ELSE ls_n-upper ).
+            DATA(lv_is_cte)  = abap_false.
+            LOOP AT it_ctes TRANSPORTING NO FIELDS WHERE name = lv_written
+                                                     AND from < ls_n-offset AND to > ls_n-offset.
+              lv_is_cte = abap_true.
+              EXIT.
+            ENDLOOP.
+            IF lv_is_cte = abap_false.
               APPEND ls_source TO et_sources.
             ENDIF.
 
@@ -775,6 +836,84 @@ CLASS zcl_sqlr_guard IMPLEMENTATION.
 
     ENDLOOP.
 
+    " In the order of the text, which the nesting above does not give.
+    SORT et_sources BY offset.
+
+  ENDMETHOD.
+
+
+  METHOD ends_clause.
+
+    rv_ends = abap_true.
+
+    " What stands before it: after an operator, a point or a word that wants
+    " an operand, this is a column or a function, not the next clause.
+    DATA(ls_before) = it_tokens[ iv_index - 1 ].
+    IF ls_before-kind = 'P' AND ls_before-value <> ')'.
+      rv_ends = abap_false.
+      RETURN.
+    ENDIF.
+    IF ls_before-kind = 'W' AND ( ls_before-upper = 'ON' OR ls_before-upper = 'AND' OR ls_before-upper = 'OR'
+                               OR ls_before-upper = 'NOT' OR ls_before-upper = 'LIKE' OR ls_before-upper = 'BETWEEN'
+                               OR ls_before-upper = 'WHEN' OR ls_before-upper = 'THEN' OR ls_before-upper = 'ELSE'
+                               OR ls_before-upper = 'CASE' OR ls_before-upper = 'ESCAPE' ).
+      rv_ends = abap_false.
+      RETURN.
+    ENDIF.
+
+    " What stands after it: no clause begins with a comma, a point or a
+    " comparison, or is followed by ON. Then it was an alias.
+    IF iv_index < lines( it_tokens ).
+      DATA(ls_after) = it_tokens[ iv_index + 1 ].
+      IF ( ls_after-kind = 'P' AND ls_after-value CA ',.=<>!|' )
+         OR ( ls_after-kind = 'W' AND ( ls_after-upper = 'ON' OR ls_after-upper = 'USING' ) ).
+        rv_ends = abap_false.
+      ENDIF.
+    ENDIF.
+
+  ENDMETHOD.
+
+
+  METHOD holds_query.
+
+    DATA(lv_total) = lines( it_tokens ).
+    DATA(lv_at)    = iv_index.
+
+    WHILE lv_at < lv_total.
+
+      DATA(ls_open)  = it_tokens[ lv_at ].
+      DATA(ls_first) = it_tokens[ lv_at + 1 ].
+
+      IF ls_first-kind = 'W' AND ( ls_first-upper = 'SELECT' OR ls_first-upper = 'WITH' ).
+        rv_yes = abap_true.
+        RETURN.
+      ENDIF.
+      IF ls_first-kind <> 'P' OR ls_first-value <> '('.
+        RETURN.
+      ENDIF.
+
+      " ( ( SELECT ... ) UNION ( SELECT ... ) ) is a query. ( ( SELECT ... )
+      " a JOIN marc b ... ) is a join in a bracket. What follows the inner
+      " bracket tells them apart.
+      LOOP AT it_tokens INTO DATA(ls_close) FROM lv_at + 2
+           WHERE kind = 'P' AND value = ')' AND depth = ls_first-depth.
+        DATA(lv_next) = sy-tabix + 1.
+        EXIT.
+      ENDLOOP.
+      IF sy-subrc <> 0 OR lv_next > lv_total.
+        RETURN.
+      ENDIF.
+      DATA(ls_next) = it_tokens[ lv_next ].
+      IF NOT ( ( ls_next-kind = 'P' AND ls_next-value = ')' AND ls_next-depth = ls_open-depth )
+            OR ( ls_next-kind = 'W' AND ( ls_next-upper = 'UNION' OR ls_next-upper = 'INTERSECT'
+                                       OR ls_next-upper = 'EXCEPT' OR ls_next-upper = 'MINUS' ) ) ).
+        RETURN.
+      ENDIF.
+
+      lv_at = lv_at + 1.
+
+    ENDWHILE.
+
   ENDMETHOD.
 
 
@@ -793,15 +932,17 @@ CLASS zcl_sqlr_guard IMPLEMENTATION.
 
   METHOD clause_enders.
     rt_words = VALUE #(
-      ( `WHERE` ) ( `GROUP` ) ( `HAVING` ) ( `ORDER` ) ( `LIMIT` ) ( `OFFSET` )
+      ( `WHERE` ) ( `GROUP` ) ( `HAVING` ) ( `ORDER` ) ( `LIMIT` )
       ( `UNION` ) ( `INTERSECT` ) ( `EXCEPT` ) ( `MINUS` ) ( `WINDOW` )
-      ( `FOR` ) ( `WITH` ) ( `SELECT` )
+      ( `SELECT` )
       ( `INNER` ) ( `LEFT` ) ( `RIGHT` ) ( `FULL` ) ( `CROSS` ) ( `OUTER` ) ( `NATURAL` ) ).
   ENDMETHOD.
 
 
   METHOD alias_stoppers.
     rt_words = clause_enders( ).
+    APPEND `FOR` TO rt_words.
+    APPEND `WITH` TO rt_words.
     APPEND `ON` TO rt_words.
     APPEND `USING` TO rt_words.
     APPEND `JOIN` TO rt_words.

@@ -142,7 +142,15 @@ constructs.
 **5. Collect the sources.** Every identifier in a `FROM` or `JOIN` position, at
 every nesting depth, including inside `WITH` clauses. A `WITH` name is a local
 alias and is *not* checked against the table list — it is not a table — but
-anything it selects from is.
+anything it selects from is. It is an alias only where it is visible: after its
+own body (from its own start with `RECURSIVE`) and inside its own bracket level.
+Anywhere else the same name is a table, and is checked.
+
+A bracket in a `FROM` list has to hold a query. A bracket around tables or a
+join is refused, valid SQL or not, because the names inside it would not be
+reported; written without the bracket, the statement runs. And a word ends the
+`FROM` clause only where a clause can begin: `LEFT( )` is a function, and
+`WINDOW` can be an alias or a column, so the scan carries on past them.
 
 **6. Check each source** against the active rows of `ZSQLR_GRANT` for the
 running user and for `*`, with pattern matching (5.5). A schema-qualified name
@@ -164,7 +172,8 @@ ABAP Unit, and the tests are the specification: every construct in 3.2/4 is its
 own refusal; evasions — a keyword hidden in a comment, a semicolon inside a
 literal, a comment inside a keyword (`SEL/**/ECT`), mixed case, nested
 comments, a `UNION` onto a forbidden source, a subquery three levels down naming
-a table nobody allowed, a `WITH` that shadows a real table name; and the allowed
+a table nobody allowed, a `WITH` that shadows a real table name, a table listed
+after a join condition, a join in brackets; and the allowed
 cases, which must not be refused — joins, `UNION ALL`, window functions, `CASE`,
 aggregates, `WITH`, scalar subqueries.
 
